@@ -17,7 +17,7 @@ test("serverless does not background-revalidate; it refetches inline", async (t)
    }
 
    await cachedFetch(mockReq("/api/home"), mockRes(), fetcher)
-   t.mock.timers.enable({ apis: ["Date"], now: Date.now() + 130_000 })
+   t.mock.timers.enable({ apis: ["Date"], now: Date.now() + 3_610_000 })
 
    const res = mockRes()
    await cachedFetch(mockReq("/api/home"), res, fetcher)
@@ -34,7 +34,7 @@ test("a failed refetch falls back to the stale body", async (t) => {
    }
 
    await cachedFetch(mockReq("/api/home"), mockRes(), fetcher)
-   t.mock.timers.enable({ apis: ["Date"], now: Date.now() + 130_000 })
+   t.mock.timers.enable({ apis: ["Date"], now: Date.now() + 3_610_000 })
    fail = true
 
    const res = mockRes()

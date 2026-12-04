@@ -51,6 +51,7 @@ function isAllowedOrigin(origin) {
 app.use((req, res, next) => {
    req.id = req.headers["x-request-id"] || crypto.randomUUID()
    res.setHeader("X-Request-Id", req.id)
+   res.setHeader("X-Robots-Tag", "noindex, nofollow")
    next()
 })
 
@@ -75,16 +76,27 @@ app.use(helmet({ contentSecurityPolicy: false, crossOriginResourcePolicy: { poli
 // inside the function just burns CPU per invocation, so only use it self-hosted.
 if (!process.env.VERCEL) app.use(compression())
 
+const RATE_LIMIT_MAX = Number(process.env.RATE_LIMIT_MAX || 60)
+const REQUIRE_ORIGIN = process.env.REQUIRE_ORIGIN === "true"
+
+app.use("/api/", (req, res, next) => {
+   if (REQUIRE_ORIGIN && !req.headers.origin) {
+      res.setHeader("Cache-Control", "no-store")
+      return res.status(403).json({ err: 1, msg: "Origin header required", reqId: req.id })
+   }
+   next()
+})
+
 app.use(
    "/api/",
    rateLimit({
       windowMs: 60 * 1000,
-      max: 120,
+      max: RATE_LIMIT_MAX,
       standardHeaders: true,
       legacyHeaders: false,
       // The default store is per-process. On Vercel that means the effective
-      // limit is 120 * (number of live instances) — treat this as abuse
-      // dampening, not a quota. A shared store is needed for a real one.
+      // limit is max * (number of live instances) — treat this as abuse
+      // dampening, not a quota. A shared store or Vercel WAF is needed for a real one.
    })
 )
 
@@ -113,15 +125,36 @@ router.get("/searchtype", ZingController.getSearchbyType)
 router.get("/recommendkeyword", ZingController.getRecommendKeyword)
 router.get("/suggestionkeyword", ZingController.getSuggestionKeyword)
 
-app.get("/health", (req, res) => res.json({ status: "ok", uptime: process.uptime(), cache: cacheModule.stats() }))
+app.get("/robots.txt", (req, res) => {
+   res.setHeader("Content-Type", "text/plain; charset=utf-8")
+   res.setHeader("Cache-Control", "public, max-age=86400, s-maxage=86400, stale-while-revalidate=604800")
+   res.send("User-agent: *\nDisallow: /\n")
+})
+
+app.get("/favicon.ico", (req, res) => {
+   res.setHeader("Cache-Control", "public, max-age=86400, s-maxage=86400")
+   res.status(204).end()
+})
+
+app.get("/health", (req, res) => {
+   res.setHeader("Cache-Control", "no-store")
+   res.json({ status: "ok", uptime: process.uptime(), cache: cacheModule.stats() })
+})
 
 app.use("/api/", router)
 
-app.get("/", (req, res) => res.json({ name: "zingmp3-api", ok: true }))
+app.get("/", (req, res) => {
+   res.setHeader("Cache-Control", "public, max-age=300, s-maxage=3600")
+   res.json({ name: "zingmp3-api", ok: true })
+})
 
 // Must stay narrow: a catch-all app.use("/") here would answer unknown /api
-// routes with 200 and hide route typos from clients.
-app.use((req, res) => res.status(404).json({ err: 1, msg: "Not found" }))
+// routes with 200 and hide route typos from clients. Cache 404s briefly at
+// the edge so scanner probes don't re-invoke the function on repeats.
+app.use((req, res) => {
+   res.setHeader("Cache-Control", "public, s-maxage=300")
+   res.status(404).json({ err: 1, msg: "Not found" })
+})
 
 // eslint-disable-next-line no-unused-vars -- Express identifies error handlers by arity.
 app.use((err, req, res, next) => {
@@ -130,6 +163,14 @@ app.use((err, req, res, next) => {
    // request config (full upstream URL, apiKey, sig) to its error messages and
    // none of that should reach a client.
    const status = raw >= 500 ? 502 : raw
+   // Never let transient gateway errors or CORS rejections get cached at the edge,
+   // while deterministic 400/404/451 verdicts get a short edge cache so floods of
+   // invalid or geo-blocked IDs don't hammer Zing or re-invoke the function.
+   if (status === 400 || status === 404 || status === 451) {
+      res.setHeader("Cache-Control", "public, s-maxage=300")
+   } else {
+      res.setHeader("Cache-Control", "no-store")
+   }
    // err.expose marks a message as safe to forward: either our own 4xx text or
    // Zing's user-facing error string. Everything else is replaced, because
    // axios error messages can carry the signed upstream URL.

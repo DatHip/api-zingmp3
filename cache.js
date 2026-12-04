@@ -14,40 +14,52 @@ const BREAKER_OPEN_MS = Number(process.env.BREAKER_OPEN_MS || 5 * 60_000)
 // serverless because the instance is frozen the moment we finish writing.
 const IS_SERVERLESS = Boolean(process.env.VERCEL)
 
-// ttl: seconds to serve fresh. query: the only query params that belong in the
-// cache key — everything else is dropped so `?utm_source=x` can't bust the
-// cache or grow the key space.
+const STATIC_TTL = { ttl: 3600, swr: 86400, browserTtl: 300 }
+const CATALOG_TTL = { ttl: 3600, swr: 86400, browserTtl: 600 }
+const SEARCH_TTL = { ttl: 600, swr: 3600, browserTtl: 120 }
+
+// ttl: seconds Vercel Edge CDN serves fresh (s-maxage) and in-memory stays fresh.
+// swr: seconds Vercel Edge CDN serves stale while revalidating asynchronously.
+// browserTtl: seconds browsers cache locally (max-age), cutting Vercel CDN requests.
+// query: the only query params that belong in the cache key — everything else is
+// dropped so `?utm_source=x` can't grow the in-memory key space.
 const ROUTES = {
-   "/api/home": { ttl: 120 },
-   "/api/homechart": { ttl: 600 },
-   "/api/newreleasechart": { ttl: 600 },
-   "/api/top100": { ttl: 900 },
-   "/api/hubhome": { ttl: 1800 },
-   "/api/radio": { ttl: 900 },
-   "/api/recommendkeyword": { ttl: 3600 },
-   "/api/songlyrics": { ttl: 86400 },
-   "/api/songinfo": { ttl: 3600 },
-   // Signed stream URLs stay valid for hours; 5 min is safe and takes the
-   // hottest path in the app (every play) off the upstream.
-   "/api/song": { ttl: 300 },
-   "/api/artist": { ttl: 1800 },
-   "/api/playlist": { ttl: 900 },
-   "/api/hubdetails": { ttl: 1800 },
-   "/api/categorymv": { ttl: 1800 },
-   "/api/mv": { ttl: 1800 },
-   "/api/weekchart": { ttl: 900, query: ["week", "year"] },
-   "/api/suggestedplaylists": { ttl: 900 },
-   "/api/newfeeds": { ttl: 300, query: ["id", "page"] },
-   "/api/searchall": { ttl: 300, query: ["keyword"] },
-   "/api/searchtype": { ttl: 300, query: ["keyword", "type", "page", "count"] },
-   "/api/suggestionkeyword": { ttl: 60, query: ["keyword"] },
-   "/api/listmv": { ttl: 900, query: ["id", "page", "count", "sort"] },
+   "/api/home": STATIC_TTL,
+   "/api/homechart": STATIC_TTL,
+   "/api/newreleasechart": STATIC_TTL,
+   "/api/top100": CATALOG_TTL,
+   "/api/hubhome": CATALOG_TTL,
+   "/api/radio": STATIC_TTL,
+   "/api/recommendkeyword": CATALOG_TTL,
+   "/api/songlyrics": { ttl: 86400, swr: 86400, browserTtl: 3600 },
+   "/api/songinfo": CATALOG_TTL,
+   // Signed stream URLs carry expiring tokens — keep edge & browser cache short
+   // (3 min edge, 1 min browser) so playback links never go stale while still
+   // absorbing bursts on popular tracks.
+   "/api/song": { ttl: 180, swr: 60, browserTtl: 60 },
+   "/api/artist": CATALOG_TTL,
+   "/api/playlist": STATIC_TTL,
+   "/api/hubdetails": CATALOG_TTL,
+   "/api/categorymv": CATALOG_TTL,
+   "/api/mv": STATIC_TTL,
+   "/api/events": STATIC_TTL,
+   "/api/eventinfo": STATIC_TTL,
+   "/api/weekchart": { ...CATALOG_TTL, query: ["week", "year"] },
+   "/api/suggestedplaylists": CATALOG_TTL,
+   "/api/newfeeds": { ...SEARCH_TTL, query: ["id", "page"] },
+   "/api/searchall": { ...SEARCH_TTL, query: ["keyword"] },
+   "/api/searchtype": { ...SEARCH_TTL, query: ["keyword", "type", "page", "count"] },
+   "/api/suggestionkeyword": { ttl: 300, swr: 1800, browserTtl: 60, query: ["keyword"] },
+   "/api/listmv": { ...STATIC_TTL, query: ["id", "page", "count", "sort"] },
 }
 
 // Entries expire on their own (ttl passed to store.set) and the store is
 // bounded, so a flood of distinct search keywords can't grow it without limit.
 const store = new NodeCache({ stdTTL: 0, checkperiod: 120, useClones: false, maxKeys: MAX_KEYS })
 const inFlight = new Set()
+// Coalesce concurrent cache misses for the same key within one instance so a
+// sudden burst doesn't stampede upstream Zing with duplicate requests.
+const inFlightMiss = new Map()
 const breaker = new Map()
 
 function routeFor(path) {
@@ -119,21 +131,26 @@ function put(key, body, ttl) {
    }
 }
 
-function setCdnCache(res, ttl) {
-   // Vercel Edge / CDN caching. s-maxage caches at edge for `ttl` seconds;
-   // stale-while-revalidate lets edge serve stale for another `ttl*STALE_MULT`
-   // while asynchronously revalidating.
-   res.setHeader("Cache-Control", `public, s-maxage=${ttl}, stale-while-revalidate=${ttl * STALE_MULTIPLIER}`)
+function setCdnCache(res, route) {
+   // Vercel Edge / CDN + browser caching.
+   // max-age caches in the browser (cuts CDN requests), s-maxage caches at
+   // Vercel Edge (cuts Function Invocations), stale-while-revalidate lets edge
+   // serve stale while refreshing asynchronously in the background.
+   const swr = route.swr ?? route.ttl * STALE_MULTIPLIER
+   const maxAgePart = route.browserTtl ? `max-age=${route.browserTtl}, ` : ""
+   res.setHeader("Cache-Control", `public, ${maxAgePart}s-maxage=${route.ttl}, stale-while-revalidate=${swr}`)
 }
 
 function circuitOpenResponse(res) {
    res.setHeader("X-Cache", "CIRCUIT-OPEN")
+   res.setHeader("Cache-Control", "no-store")
    return res.status(503).json({ err: 1, msg: "upstream circuit open" })
 }
 
 async function cachedFetch(req, res, fetcher) {
    const key = cacheKey(req)
-   const ttl = ttlFor(key)
+   const route = routeFor(key.split("?")[0])
+   const ttl = route ? route.ttl : 0
 
    if (!ttl) {
       if (breakerOpen(key)) return circuitOpenResponse(res)
@@ -148,8 +165,6 @@ async function cachedFetch(req, res, fetcher) {
       }
    }
 
-   setCdnCache(res, ttl)
-
    // NOTE: useClones is false, so `entry.body` is handed out by reference.
    // Never mutate a response body downstream of this point or the cache is
    // poisoned for every subsequent hit.
@@ -158,6 +173,7 @@ async function cachedFetch(req, res, fetcher) {
    if (entry) {
       const age = (Date.now() - entry.storedAt) / 1000
       if (age < ttl) {
+         setCdnCache(res, route)
          res.setHeader("X-Cache", "HIT")
          return res.json(entry.body)
       }
@@ -166,6 +182,7 @@ async function cachedFetch(req, res, fetcher) {
       // edge's stale-while-revalidate absorb the latency instead; otherwise the
       // revalidation is killed mid-flight and `inFlight` leaks the key forever.
       if (!IS_SERVERLESS && isWithinStaleWindow(entry, ttl)) {
+         setCdnCache(res, route)
          res.setHeader("X-Cache", "STALE")
          res.json(entry.body)
          if (!inFlight.has(key) && !breakerOpen(key)) {
@@ -186,6 +203,7 @@ async function cachedFetch(req, res, fetcher) {
 
    if (breakerOpen(key)) {
       if (entry) {
+         setCdnCache(res, route)
          res.setHeader("X-Cache", "STALE-CIRCUIT")
          return res.json(entry.body)
       }
@@ -193,14 +211,31 @@ async function cachedFetch(req, res, fetcher) {
    }
 
    try {
-      const body = await fetcher()
-      put(key, body, ttl)
-      recordSuccess(key)
+      let pending = inFlightMiss.get(key)
+      if (!pending) {
+         pending = Promise.resolve()
+            .then(() => fetcher())
+            .then((body) => {
+               put(key, body, ttl)
+               recordSuccess(key)
+               return body
+            })
+            .catch((err) => {
+               if (isOutage(err)) recordFail(key)
+               throw err
+            })
+            .finally(() => {
+               inFlightMiss.delete(key)
+            })
+         inFlightMiss.set(key, pending)
+      }
+      const body = await pending
+      setCdnCache(res, route)
       res.setHeader("X-Cache", "MISS")
       return res.json(body)
    } catch (err) {
-      if (isOutage(err)) recordFail(key)
       if (entry) {
+         setCdnCache(res, route)
          res.setHeader("X-Cache", "STALE-ERROR")
          return res.json(entry.body)
       }
@@ -220,13 +255,21 @@ function stats() {
       else stale++
    }
    const openBreakers = [...breaker.entries()].filter(([, b]) => b.openUntil > now).map(([k]) => k)
-   return { keys: store.keys().length, maxKeys: MAX_KEYS, fresh, stale, openBreakers, inFlight: inFlight.size }
+   return {
+      keys: store.keys().length,
+      maxKeys: MAX_KEYS,
+      fresh,
+      stale,
+      openBreakers,
+      inFlight: inFlight.size + inFlightMiss.size,
+   }
 }
 
 // Test seam: the module keeps process-wide state, so suites need a clean slate.
 function reset() {
    store.flushAll()
    inFlight.clear()
+   inFlightMiss.clear()
    breaker.clear()
 }
 

@@ -22,7 +22,9 @@ test("cacheKey ignores query on routes that declare none", () => {
 })
 
 test("ttlFor matches path params via prefix", () => {
-   assert.equal(ttlFor("/api/song/ZWZB969E"), 300)
+   assert.equal(ttlFor("/api/song/ZWZB969E"), 180)
+   assert.equal(ttlFor("/api/events"), 3600)
+   assert.equal(ttlFor("/api/eventinfo/123"), 3600)
    assert.equal(ttlFor("/api/nope"), 0)
 })
 
@@ -48,12 +50,35 @@ test("first call MISSes, second HITs without calling upstream", async () => {
 test("cached routes advertise edge caching, uncached ones bypass", async () => {
    const cached = mockRes()
    await cachedFetch(mockReq("/api/home"), cached, async () => ({}))
-   assert.match(cached.headers["Cache-Control"], /^public, s-maxage=120, stale-while-revalidate=360$/)
+   assert.match(cached.headers["Cache-Control"], /^public, max-age=300, s-maxage=3600, stale-while-revalidate=86400$/)
+
+   const stream = mockRes()
+   await cachedFetch(mockReq("/api/song/ZWZB969E"), stream, async () => ({}))
+   assert.match(stream.headers["Cache-Control"], /^public, max-age=60, s-maxage=180, stale-while-revalidate=60$/)
 
    const uncached = mockRes()
    await cachedFetch(mockReq("/api/unlisted"), uncached, async () => ({}))
    assert.equal(uncached.headers["X-Cache"], "BYPASS")
    assert.equal(uncached.headers["Cache-Control"], undefined)
+})
+
+test("concurrent misses for the same key share one upstream fetch", async () => {
+   let calls = 0
+   const fetcher = async () => {
+      calls++
+      await tick()
+      return { data: calls }
+   }
+
+   const resA = mockRes()
+   const resB = mockRes()
+   await Promise.all([
+      cachedFetch(mockReq("/api/home"), resA, fetcher),
+      cachedFetch(mockReq("/api/home"), resB, fetcher),
+   ])
+   assert.equal(calls, 1)
+   assert.deepEqual(resA.body, { data: 1 })
+   assert.deepEqual(resB.body, { data: 1 })
 })
 
 test("breaker opens after the failure threshold and short-circuits", async () => {
@@ -99,7 +124,7 @@ test("a stale entry is served immediately and revalidated in the background", as
 
    await cachedFetch(mockReq("/api/home"), mockRes(), fetcher)
 
-   t.mock.timers.enable({ apis: ["Date"], now: Date.now() + 130_000 })
+   t.mock.timers.enable({ apis: ["Date"], now: Date.now() + 3_610_000 })
 
    const stale = mockRes()
    await cachedFetch(mockReq("/api/home"), stale, fetcher)
@@ -120,7 +145,7 @@ test("entries are evicted once past the stale window", async (t) => {
    await cachedFetch(mockReq("/api/home"), mockRes(), async () => ({ data: 1 }))
    assert.equal(stats().keys, 1)
 
-   // ttl 120 * CACHE_STALE_MULT 3 = 360s of retention.
-   t.mock.timers.enable({ apis: ["Date"], now: Date.now() + 400_000 })
+   // ttl 3600 * CACHE_STALE_MULT 3 = 10800s of retention.
+   t.mock.timers.enable({ apis: ["Date"], now: Date.now() + 10_900_000 })
    assert.equal(stats().keys, 0, "node-cache TTL expired the entry instead of leaking it")
 })

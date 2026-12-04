@@ -4,6 +4,17 @@ const request = require("supertest")
 const app = require("../server")
 const { statusForUpstream, messageForUpstream } = require("../zingClient")
 
+test("robots.txt blocks all crawlers and is edge-cached; favicon returns cached 204", async () => {
+   const robots = await request(app).get("/robots.txt")
+   assert.equal(robots.status, 200)
+   assert.equal(robots.text, "User-agent: *\nDisallow: /\n")
+   assert.match(robots.headers["cache-control"], /s-maxage=86400/)
+
+   const fav = await request(app).get("/favicon.ico")
+   assert.equal(fav.status, 204)
+   assert.match(fav.headers["cache-control"], /s-maxage=86400/)
+})
+
 test("root answers, unknown routes 404", async () => {
    const root = await request(app).get("/")
    assert.equal(root.status, 200)
