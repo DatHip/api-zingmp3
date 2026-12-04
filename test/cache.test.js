@@ -115,6 +115,32 @@ test("a rejection Zing delivered on purpose never opens the breaker", async () =
    assert.deepEqual(stats().openBreakers, [])
 })
 
+test("a 451 geo-block becomes a cacheable 200 payload with long edge TTL", async () => {
+   let calls = 0
+   const geoBlocked = async () => {
+      calls++
+      const err = new Error("Bài này bị Zing giới hạn theo quốc gia.")
+      err.status = 451
+      err.upstream = { err: -201 }
+      throw err
+   }
+
+   const first = mockRes()
+   await cachedFetch(mockReq("/api/song/x5Y6EycbxmA"), first, geoBlocked)
+   assert.equal(first.statusCode, 200)
+   assert.equal(first.headers["X-Cache"], "MISS")
+   assert.match(first.headers["Cache-Control"], /^public, max-age=3600, s-maxage=3600, stale-while-revalidate=86400$/)
+   assert.equal(first.body.reason, "region")
+   assert.equal(first.body.data, null)
+
+   const second = mockRes()
+   await cachedFetch(mockReq("/api/song/x5Y6EycbxmA"), second, geoBlocked)
+   assert.equal(second.headers["X-Cache"], "HIT")
+   assert.equal(second.body.reason, "region")
+   assert.equal(calls, 1)
+   assert.deepEqual(stats().openBreakers, [])
+})
+
 test("a stale entry is served immediately and revalidated in the background", async (t) => {
    let calls = 0
    const fetcher = async () => {

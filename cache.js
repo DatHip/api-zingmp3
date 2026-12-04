@@ -17,6 +17,10 @@ const IS_SERVERLESS = Boolean(process.env.VERCEL)
 const STATIC_TTL = { ttl: 3600, swr: 86400, browserTtl: 300 }
 const CATALOG_TTL = { ttl: 3600, swr: 86400, browserTtl: 600 }
 const SEARCH_TTL = { ttl: 600, swr: 3600, browserTtl: 120 }
+// Vercel Edge only caches 200/404/410/3xx (not 451). Returning a 200 payload
+// for geo-blocked tracks lets Vercel Edge + browsers cache the verdict for 1h+
+// instead of invoking the serverless function on every click.
+const GEO_BLOCK_ROUTE = { ttl: 3600, swr: 86400, browserTtl: 3600 }
 
 // ttl: seconds Vercel Edge CDN serves fresh (s-maxage) and in-memory stays fresh.
 // swr: seconds Vercel Edge CDN serves stale while revalidating asynchronously.
@@ -123,11 +127,20 @@ function isWithinStaleWindow(entry, ttl) {
 // maxKeys makes store.set throw once the cache is full. A failed write just
 // means the next request is a miss, which is strictly better than crashing the
 // request that happened to be the one to hit the ceiling.
-function put(key, body, ttl) {
+function put(key, body, ttl, cacheRoute) {
    try {
-      store.set(key, { body, storedAt: Date.now() }, Math.ceil(ttl * STALE_MULTIPLIER))
+      store.set(key, { body, storedAt: Date.now(), ttl, cacheRoute }, Math.ceil(ttl * STALE_MULTIPLIER))
    } catch {
       /* cache full — serve uncached */
+   }
+}
+
+function geoBlockPayload(err) {
+   return {
+      err: err?.upstream?.err ?? -201,
+      reason: "region",
+      msg: err?.message || "Bài này bị Zing giới hạn theo quốc gia.",
+      data: null,
    }
 }
 
@@ -171,9 +184,11 @@ async function cachedFetch(req, res, fetcher) {
    const entry = store.get(key)
 
    if (entry) {
+      const entryTtl = entry.ttl || ttl
+      const entryRoute = entry.cacheRoute || route
       const age = (Date.now() - entry.storedAt) / 1000
-      if (age < ttl) {
-         setCdnCache(res, route)
+      if (age < entryTtl) {
+         setCdnCache(res, entryRoute)
          res.setHeader("X-Cache", "HIT")
          return res.json(entry.body)
       }
@@ -181,18 +196,22 @@ async function cachedFetch(req, res, fetcher) {
       // response. On serverless we fall through to a blocking fetch and let the
       // edge's stale-while-revalidate absorb the latency instead; otherwise the
       // revalidation is killed mid-flight and `inFlight` leaks the key forever.
-      if (!IS_SERVERLESS && isWithinStaleWindow(entry, ttl)) {
-         setCdnCache(res, route)
+      if (!IS_SERVERLESS && isWithinStaleWindow(entry, entryTtl)) {
+         setCdnCache(res, entryRoute)
          res.setHeader("X-Cache", "STALE")
          res.json(entry.body)
          if (!inFlight.has(key) && !breakerOpen(key)) {
             inFlight.add(key)
             fetcher()
                .then((body) => {
-                  put(key, body, ttl)
+                  put(key, body, ttl, route)
                   recordSuccess(key)
                })
                .catch((err) => {
+                  if (err?.status === 451) {
+                     put(key, geoBlockPayload(err), GEO_BLOCK_ROUTE.ttl, GEO_BLOCK_ROUTE)
+                     return
+                  }
                   if (isOutage(err)) recordFail(key)
                })
                .finally(() => inFlight.delete(key))
@@ -203,7 +222,7 @@ async function cachedFetch(req, res, fetcher) {
 
    if (breakerOpen(key)) {
       if (entry) {
-         setCdnCache(res, route)
+         setCdnCache(res, entry.cacheRoute || route)
          res.setHeader("X-Cache", "STALE-CIRCUIT")
          return res.json(entry.body)
       }
@@ -216,11 +235,16 @@ async function cachedFetch(req, res, fetcher) {
          pending = Promise.resolve()
             .then(() => fetcher())
             .then((body) => {
-               put(key, body, ttl)
+               put(key, body, ttl, route)
                recordSuccess(key)
-               return body
+               return { body, cacheRoute: route }
             })
             .catch((err) => {
+               if (err?.status === 451) {
+                  const body = geoBlockPayload(err)
+                  put(key, body, GEO_BLOCK_ROUTE.ttl, GEO_BLOCK_ROUTE)
+                  return { body, cacheRoute: GEO_BLOCK_ROUTE }
+               }
                if (isOutage(err)) recordFail(key)
                throw err
             })
@@ -229,13 +253,13 @@ async function cachedFetch(req, res, fetcher) {
             })
          inFlightMiss.set(key, pending)
       }
-      const body = await pending
-      setCdnCache(res, route)
+      const { body, cacheRoute } = await pending
+      setCdnCache(res, cacheRoute)
       res.setHeader("X-Cache", "MISS")
       return res.json(body)
    } catch (err) {
       if (entry) {
-         setCdnCache(res, route)
+         setCdnCache(res, entry.cacheRoute || route)
          res.setHeader("X-Cache", "STALE-ERROR")
          return res.json(entry.body)
       }
